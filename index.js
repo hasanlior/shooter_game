@@ -14,28 +14,74 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 
-// Oyuncu verileri
-const players = {};
-const bullets = {};
-let bulletIdCounter = 0;
-
 // Oyun konstları
 const GAME_CONFIG = {
     WORLD_WIDTH: 2000,
     WORLD_HEIGHT: 1200,
     BULLET_SPEED: 950,
     BULLET_LIFETIME: 3000, // ms
-    MAX_PLAYERS: 8
+    MAX_PLAYERS: 8,
+    TICK_RATE: 20, // Saniyede 20 güncelleme
+    MAX_MOVE_SPEED: 400,
+    MAX_JUMP_SPEED: 600
 };
+
+// Tickrate için değişkenler
+const gameState = {
+    players: {},
+    bullets: {},
+    pendingUpdates: {},
+    lastTick: Date.now()
+};
+
+let bulletIdCounter = 0;
 
 // Ana sayfa
 app.get('/', (req, res) => {
     res.json({
         message: '2D Shooter Multiplayer Server',
-        players: Object.keys(players).length,
-        status: 'running'
+        players: Object.keys(gameState.players).length,
+        status: 'running',
+        tickRate: GAME_CONFIG.TICK_RATE
     });
 });
+
+// Tick sistemi - düzenli güncelleme döngüsü
+function gameLoop() {
+    const now = Date.now();
+    const deltaTime = now - gameState.lastTick;
+    
+    if (deltaTime >= (1000 / GAME_CONFIG.TICK_RATE)) {
+        // Bekleyen güncellemeleri işle ve gönder
+        if (Object.keys(gameState.pendingUpdates).length > 0) {
+            const updatesToSend = { ...gameState.pendingUpdates };
+            gameState.pendingUpdates = {};
+            
+            // Batch olarak gönder
+            wss.clients.forEach(client => {
+                if (client.readyState === WebSocket.OPEN) {
+                    client.send(JSON.stringify({ 
+                        event: 'batch_update', 
+                        data: {
+                            players: updatesToSend,
+                            timestamp: now
+                        }
+                    }));
+                }
+            });
+            
+            console.log(`📊 Tick: ${Object.keys(updatesToSend).length} güncelleme gönderildi`);
+        }
+        
+        gameState.lastTick = now;
+    }
+    
+    // Bir sonraki frame için
+    setTimeout(gameLoop, 16); // ~60 FPS loop
+}
+
+// Game loop'u başlat
+gameLoop();
 
 // WebSocket bağlantıları
 wss.on('connection', (ws) => {
@@ -71,12 +117,12 @@ wss.on('connection', (ws) => {
             
             switch (event) {
                 case 'player_join':
-                    if (Object.keys(players).length >= GAME_CONFIG.MAX_PLAYERS) {
+                    if (Object.keys(gameState.players).length >= GAME_CONFIG.MAX_PLAYERS) {
                         sendMessage('server_full');
                         return;
                     }
 
-                    players[ws.id] = {
+                    gameState.players[ws.id] = {
                         id: ws.id,
                         name: data.name || `Player_${ws.id.substring(0, 6)}`,
                         x: Math.random() * GAME_CONFIG.WORLD_WIDTH,
@@ -91,92 +137,123 @@ wss.on('connection', (ws) => {
                         isShooting: false,
                         health: 100,
                         score: 0,
-                        lastUpdate: Date.now()
+                        lastUpdate: Date.now(),
+                        lastPosition: { x: 0, y: 0 }, // Delta compression için
+                        needsUpdate: true
                     };
 
                     // Yeni oyuncuya mevcut oyuncuları gönder
-                    sendMessage('current_players', players);
+                    sendMessage('current_players', gameState.players);
                     
                     // Diğer oyunculara yeni oyuncuyu bildir
-                    broadcast('player_joined', players[ws.id], ws.id);
+                    broadcast('player_joined', gameState.players[ws.id], ws.id);
                     
-                    console.log(`${players[ws.id].name} oyuna katıldı`);
+                    console.log(`${gameState.players[ws.id].name} oyuna katıldı`);
                     break;
 
                 case 'player_move':
-                    if (!players[ws.id]) return;
+                    if (!gameState.players[ws.id]) return;
 
-                    const player = players[ws.id];
+                    const player = gameState.players[ws.id];
+                    let hasChanges = false;
                     
-                    // Güvenlik kontrolleri
+                    // Pozisyon değişiklikleri kontrol et (compression için)
+                    const oldX = player.x;
+                    const oldY = player.y;
+                    
+                    // Güvenlik kontrolleri ve güncelleme
                     if (typeof data.x === 'number' && typeof data.y === 'number') {
-                        player.x = Math.max(0, Math.min(data.x, GAME_CONFIG.WORLD_WIDTH));
-                        player.y = Math.max(0, Math.min(data.y, GAME_CONFIG.WORLD_HEIGHT));
+                        const newX = Math.round(Math.max(0, Math.min(data.x, GAME_CONFIG.WORLD_WIDTH)));
+                        const newY = Math.round(Math.max(0, Math.min(data.y, GAME_CONFIG.WORLD_HEIGHT)));
+                        
+                        // Önemli değişiklik var mı kontrol et (5 pixel threshold)
+                        if (Math.abs(newX - oldX) > 5 || Math.abs(newY - oldY) > 5) {
+                            player.x = newX;
+                            player.y = newY;
+                            hasChanges = true;
+                        }
                     }
                     
                     if (typeof data.velocityX === 'number') {
-                        player.velocityX = Math.max(-400, Math.min(data.velocityX, 400));
+                        const newVelX = Math.round(Math.max(-GAME_CONFIG.MAX_MOVE_SPEED, Math.min(data.velocityX, GAME_CONFIG.MAX_MOVE_SPEED)));
+                        if (Math.abs(newVelX - player.velocityX) > 10) {
+                            player.velocityX = newVelX;
+                            hasChanges = true;
+                        }
                     }
                     
                     if (typeof data.velocityY === 'number') {
-                        player.velocityY = Math.max(-600, Math.min(data.velocityY, 600));
+                        const newVelY = Math.round(Math.max(-GAME_CONFIG.MAX_JUMP_SPEED, Math.min(data.velocityY, GAME_CONFIG.MAX_JUMP_SPEED)));
+                        if (Math.abs(newVelY - player.velocityY) > 10) {
+                            player.velocityY = newVelY;
+                            hasChanges = true;
+                        }
                     }
 
-                    if (typeof data.direction === 'number') {
+                    if (typeof data.direction === 'number' && data.direction !== player.direction) {
                         player.direction = data.direction;
+                        hasChanges = true;
                     }
 
-                    if (typeof data.isOnFloor === 'boolean') {
+                    if (typeof data.isOnFloor === 'boolean' && data.isOnFloor !== player.isOnFloor) {
                         player.isOnFloor = data.isOnFloor;
+                        hasChanges = true;
                     }
 
                     if (typeof data.jumpCount === 'number') {
-                        player.jumpCount = Math.max(0, Math.min(data.jumpCount, 3));
+                        const newJumpCount = Math.max(0, Math.min(data.jumpCount, 3));
+                        if (newJumpCount !== player.jumpCount) {
+                            player.jumpCount = newJumpCount;
+                            hasChanges = true;
+                        }
                     }
 
-                    if (typeof data.isFlipped === 'boolean') {
+                    if (typeof data.isFlipped === 'boolean' && data.isFlipped !== player.isFlipped) {
                         player.isFlipped = data.isFlipped;
+                        hasChanges = true;
                     }
 
-                    if (typeof data.isShooting === 'boolean') {
+                    if (typeof data.isShooting === 'boolean' && data.isShooting !== player.isShooting) {
                         player.isShooting = data.isShooting;
+                        hasChanges = true;
                     }
 
-                    player.lastUpdate = Date.now();
-
-                    // Diğer oyunculara güncellemeyi gönder
-                    broadcast('player_moved', {
-                        id: ws.id,
-                        x: player.x,
-                        y: player.y,
-                        velocityX: player.velocityX,
-                        velocityY: player.velocityY,
-                        direction: player.direction,
-                        isOnFloor: player.isOnFloor,
-                        jumpCount: player.jumpCount,
-                        isFlipped: player.isFlipped,
-                        isShooting: player.isShooting
-                    }, ws.id);
+                    // Sadece değişiklik varsa pending updates'e ekle
+                    if (hasChanges) {
+                        player.lastUpdate = Date.now();
+                        gameState.pendingUpdates[ws.id] = {
+                            id: ws.id,
+                            x: player.x,
+                            y: player.y,
+                            velocityX: player.velocityX,
+                            velocityY: player.velocityY,
+                            direction: player.direction,
+                            isOnFloor: player.isOnFloor,
+                            jumpCount: player.jumpCount,
+                            isFlipped: player.isFlipped,
+                            isShooting: player.isShooting
+                        };
+                    }
                     break;
 
                 case 'player_shoot':
-                    if (!players[ws.id]) return;
+                    if (!gameState.players[ws.id]) return;
 
-                    const shooter = players[ws.id];
+                    const shooter = gameState.players[ws.id];
                     const bulletId = `bullet_${bulletIdCounter++}`;
                     
                     const bullet = {
                         id: bulletId,
                         ownerId: ws.id,
                         ownerName: shooter.name,
-                        x: data.x || shooter.x,
-                        y: data.y || shooter.y,
+                        x: Math.round(data.x || shooter.x),
+                        y: Math.round(data.y || shooter.y),
                         direction: data.direction || shooter.direction,
                         speed: GAME_CONFIG.BULLET_SPEED,
                         createdAt: Date.now()
                     };
 
-                    bullets[bulletId] = bullet;
+                    gameState.bullets[bulletId] = bullet;
 
                     // Tüm oyunculara mermi bilgisini gönder
                     wss.clients.forEach(client => {
@@ -187,8 +264,8 @@ wss.on('connection', (ws) => {
 
                     // Mermiyi belirli süre sonra temizle
                     setTimeout(() => {
-                        if (bullets[bulletId]) {
-                            delete bullets[bulletId];
+                        if (gameState.bullets[bulletId]) {
+                            delete gameState.bullets[bulletId];
                             wss.clients.forEach(client => {
                                 if (client.readyState === WebSocket.OPEN) {
                                     client.send(JSON.stringify({ event: 'bullet_destroyed', data: { id: bulletId } }));
@@ -201,11 +278,11 @@ wss.on('connection', (ws) => {
                     break;
 
                 case 'bullet_hit':
-                    if (!bullets[data.bulletId] || !players[data.targetId]) return;
+                    if (!gameState.bullets[data.bulletId] || !gameState.players[data.targetId]) return;
 
-                    const bulletHit = bullets[data.bulletId];
-                    const target = players[data.targetId];
-                    const shooterHit = players[bulletHit.ownerId];
+                    const bulletHit = gameState.bullets[data.bulletId];
+                    const target = gameState.players[data.targetId];
+                    const shooterHit = gameState.players[bulletHit.ownerId];
 
                     // Kendi kendine vuramaz
                     if (bulletHit.ownerId === data.targetId) return;
@@ -218,7 +295,7 @@ wss.on('connection', (ws) => {
                     }
 
                     // Mermiyi yok et
-                    delete bullets[data.bulletId];
+                    delete gameState.bullets[data.bulletId];
                     wss.clients.forEach(client => {
                         if (client.readyState === WebSocket.OPEN) {
                             client.send(JSON.stringify({ event: 'bullet_destroyed', data: { id: data.bulletId } }));
@@ -284,18 +361,18 @@ wss.on('connection', (ws) => {
 
     // Oyuncu ayrıldı
     ws.on('close', () => {
-        if (players[ws.id]) {
-            console.log(`${players[ws.id].name} oyundan ayrıldı`);
-            delete players[ws.id];
+        if (gameState.players[ws.id]) {
+            console.log(`${gameState.players[ws.id].name} oyundan ayrıldı`);
+            delete gameState.players[ws.id];
             
             // Diğer oyunculara bildir
             broadcast('player_left', ws.id, ws.id);
         }
 
         // Bu oyuncunun mermilerini temizle
-        Object.keys(bullets).forEach(bulletId => {
-            if (bullets[bulletId].ownerId === ws.id) {
-                delete bullets[bulletId];
+        Object.keys(gameState.bullets).forEach(bulletId => {
+            if (gameState.bullets[bulletId].ownerId === ws.id) {
+                delete gameState.bullets[bulletId];
                 wss.clients.forEach(client => {
                     if (client.readyState === WebSocket.OPEN) {
                         client.send(JSON.stringify({ event: 'bullet_destroyed', data: { id: bulletId } }));
@@ -309,19 +386,28 @@ wss.on('connection', (ws) => {
 // Periyodik temizlik - aktif olmayan oyuncuları kaldır
 setInterval(() => {
     const now = Date.now();
-    Object.keys(players).forEach(playerId => {
-        if (now - players[playerId].lastUpdate > 30000) { // 30 saniye
-            console.log(`${players[playerId].name} inaktif, kaldırılıyor`);
-            delete players[playerId];
-            io.emit('player_left', playerId);
+    Object.keys(gameState.players).forEach(playerId => {
+        if (now - gameState.players[playerId].lastUpdate > 30000) { // 30 saniye
+            console.log(`${gameState.players[playerId].name} inaktif, kaldırılıyor`);
+            delete gameState.players[playerId];
+            
+            wss.clients.forEach(client => {
+                if (client.readyState === WebSocket.OPEN) {
+                    client.send(JSON.stringify({ event: 'player_left', data: playerId }));
+                }
+            });
         }
     });
 
     // Eski mermileri temizle
-    Object.keys(bullets).forEach(bulletId => {
-        if (now - bullets[bulletId].createdAt > GAME_CONFIG.BULLET_LIFETIME) {
-            delete bullets[bulletId];
-            io.emit('bullet_destroyed', { id: bulletId });
+    Object.keys(gameState.bullets).forEach(bulletId => {
+        if (now - gameState.bullets[bulletId].createdAt > GAME_CONFIG.BULLET_LIFETIME) {
+            delete gameState.bullets[bulletId];
+            wss.clients.forEach(client => {
+                if (client.readyState === WebSocket.OPEN) {
+                    client.send(JSON.stringify({ event: 'bullet_destroyed', data: { id: bulletId } }));
+                }
+            });
         }
     });
 }, 10000); // Her 10 saniyede bir
