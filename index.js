@@ -242,39 +242,34 @@ wss.on('connection', (ws) => {
                     const shooter = gameState.players[ws.id];
                     const bulletId = `bullet_${bulletIdCounter++}`;
                     
+                    // Sadece başlangıç bilgilerini sakla, hareket client-side
                     const bullet = {
                         id: bulletId,
                         ownerId: ws.id,
                         ownerName: shooter.name,
-                        x: Math.round(data.x || shooter.x),
-                        y: Math.round(data.y || shooter.y),
+                        startX: Math.round(data.x || shooter.x),
+                        startY: Math.round(data.y || shooter.y),
                         direction: data.direction || shooter.direction,
-                        speed: GAME_CONFIG.BULLET_SPEED,
                         createdAt: Date.now()
                     };
 
                     gameState.bullets[bulletId] = bullet;
 
-                    // Tüm oyunculara mermi bilgisini gönder
+                    // Tüm oyunculara sadece başlangıç bilgisini gönder
                     wss.clients.forEach(client => {
                         if (client.readyState === WebSocket.OPEN) {
                             client.send(JSON.stringify({ event: 'bullet_created', data: bullet }));
                         }
                     });
 
-                    // Mermiyi belirli süre sonra temizle
+                    // Mermiyi belirli süre sonra temizle (server memory için)
                     setTimeout(() => {
                         if (gameState.bullets[bulletId]) {
                             delete gameState.bullets[bulletId];
-                            wss.clients.forEach(client => {
-                                if (client.readyState === WebSocket.OPEN) {
-                                    client.send(JSON.stringify({ event: 'bullet_destroyed', data: { id: bulletId } }));
-                                }
-                            });
                         }
                     }, GAME_CONFIG.BULLET_LIFETIME);
 
-                    console.log(`${shooter.name} ateş etti - Mermi ID: ${bulletId}`);
+                    console.log(`${shooter.name} ateş etti - Client-side bullet: ${bulletId}`);
                     break;
 
                 case 'bullet_hit':
@@ -348,6 +343,13 @@ wss.on('connection', (ws) => {
 
                 case 'ping':
                     sendMessage('pong');
+                    break;
+
+                case 'generic_data':
+                    // Jump effects ve diğer generic data için
+                    console.log(`Generic data alındı: ${JSON.stringify(data)} from ${ws.id}`);
+                    // Tüm diğer oyunculara ilet
+                    broadcast('generic_data', data, ws.id);
                     break;
 
                 default:
